@@ -5,24 +5,18 @@ import queue
 import threading
 import subprocess
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import ttk, messagebox, filedialog
 from datetime import datetime
-import tkinter as tk
-from tkinter import messagebox, filedialog
-import xml.etree.ElementTree as ET
-
+import xml.etree.ElementTree as ET    # fichier XML
 import serial
 import serial.tools.list_ports
-
-import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
-import xml.etree.ElementTree as ET
-
 import numpy as np
-from matplotlib.figure import Figure
+from matplotlib.figure import Figure  # pour l'aperçu du trajet du verin
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 
 BG = "#2b2b3b"
+BG_BLOCK = "#363650"
+
 FIELDS = [("Name", "Nom", 10, ""),
           ("Position", "Position (mm)", 12, "0.000"),
           ("Velocity", "Vitesse (mm/s)", 12, "10.000"),
@@ -30,11 +24,7 @@ FIELDS = [("Name", "Nom", 10, ""),
           ("Deccleration", "Décél. (mm/s²)", 12, "666.678")]
 NUMERIC = ("Position", "Velocity", "Acceleration", "Deccleration")
 
-
-BG = "#2b2b3b"
-BG_BLOCK = "#363650"
-
-# (clé, titre, position, vitesse, accélération) par défaut
+# Manip complète de la séquence : prégonflement + plateau + cycles + redescente
 PREGONFLEMENT = ("pre", "Prégonflement", "-160.000", "10.000", "666.678")
 PLATEAU_PRE = ("plat_pre", "Plateau", "0.000", "4.000", "666.678")
 CYCLE_BLOCKS = [("montee",  "Montée",         "50.000",  "10.000", "666.678"),
@@ -43,7 +33,7 @@ CYCLE_BLOCKS = [("montee",  "Montée",         "50.000",  "10.000", "666.678"),
                 ("plat_b",  "Plateau bas",    "0.000",   "4.000",  "666.678")]
 REDESCENTE = ("redesc", "Redescente", "160.000", "10.000", "666.678")
 
-# préfixes de noms de tasks (ASCII pour éviter tout souci d'encodage)
+# préfixes de noms de tasks ASCII
 NAME_PREFIX = {"pre": "Pregonflement", "plat_pre": "PlateauPregonflement",
                "montee": "Montee", "plat_h": "PlateauHaut",
                "descente": "Descente", "plat_b": "PlateauBas", "redesc": "Redescente"}
@@ -51,7 +41,7 @@ NAME_PREFIX = {"pre": "Pregonflement", "plat_pre": "PlateauPregonflement",
 class TaskForm(tk.Frame):
     def __init__(self, parent):
         super().__init__(parent, bg=BG)
-        self.vars = {}   # clé -> {"pos": StringVar, "vel": StringVar, "acc": StringVar}
+        self.vars = {}
 
         cols = tk.Frame(self, bg=BG)
         cols.pack(side="top", anchor="n")
@@ -62,7 +52,7 @@ class TaskForm(tk.Frame):
         self._block(c1, PREGONFLEMENT).pack()
         self._block(c1, PLATEAU_PRE).pack(pady=(8, 0))
 
-        # Colonne 2 : cycle (grille 2x2)
+        # Colonne 2 : cycle
         c2 = tk.Frame(cols, bg=BG); c2.grid(row=0, column=1, padx=8, sticky="n")
         head = tk.Frame(c2, bg=BG); head.pack(anchor="w")
         tk.Label(head, text="2 · Cycle", bg=BG, fg="#aaaaff",font=("Arial", 12, "bold")).pack(side="left")
@@ -135,8 +125,6 @@ class TaskForm(tk.Frame):
         pos, vel, acc = self._read("plat_pre", "Plateau (prégonflement)")
         seq.append((NAME_PREFIX["plat_pre"], pos, vel, acc))
 
-# ... la suite (cycles, redescente) ne change pas
-
         cycle = [(k, t, self._read(k, t)) for k, t, *_ in CYCLE_BLOCKS]
         for i in range(1, n + 1):
             for k, t, (pos, vel, acc) in cycle:
@@ -146,11 +134,9 @@ class TaskForm(tk.Frame):
         seq.append((NAME_PREFIX["redesc"], pos, vel, acc))
         return seq
 
-        # ---------- aperçu ----------
     @staticmethod
     def _segment(x0, d, v, a, t0, n=60):
-        """Profil trapézoïdal (ou triangulaire) d'un déplacement d.
-        Retourne (t, x, durée). Décélération = accélération."""
+        """Profil trapézoïdal (ou triangulaire) d'un déplacement d"""
         dist = abs(d)
         if dist == 0:
             return np.array([t0]), np.array([x0]), 0.0
@@ -172,6 +158,7 @@ class TaskForm(tk.Frame):
                      dist - 0.5 * a * (T - tau) ** 2))
         return t0 + tau, x0 + s * x, T
 
+    # aperçu du trajet du piston
     def preview(self):
         try:
             seq = self._build_sequence()
@@ -220,11 +207,11 @@ class TaskForm(tk.Frame):
         NavigationToolbar2Tk(canvas, win)      # zoom, déplacement, export image
         canvas.get_tk_widget().pack(fill="both", expand=True)
         
-    # ---------- génération XML ----------
+    # génération fichier XML
     def _add_task(self, root, i, total, name, pos, vel, acc):
         first, last = (i == 0), (i == total - 1)
 
-        # Règles déduites de ton exemple (à vérifier avec ton variateur)
+        # (à vérifier avec le variateur)
         control_word = 7 if last else (21 if first else 23)
         type_ = "RelativeStartPos" if first else "RelativeActualPos"
         next_num = -1 if last else i + 1
@@ -244,7 +231,7 @@ class TaskForm(tk.Frame):
         add("VelocityUnits", "(mm)/s")
         add("Acceleration", f"{acc:.3f}")
         add("AccelerationUnits", "(mm)/s^2")
-        add("Deccleration", f"{acc:.3f}")          # décélération = accélération
+        add("Deccleration", f"{acc:.3f}")
         add("DecclerationUnits", "(mm)/s^2")
         add("ControlWord", control_word)
         add("CustomerProfileTableNumber", 0)
@@ -261,11 +248,12 @@ class TaskForm(tk.Frame):
 
         u = ET.SubElement(t, "UnitsInformation")
         for tag, val in [("MotorType", "PermanentMagnetRotary"),
-                         ("PostionUnit", 3), ("VelocityUnit", 3), ("AccelerationUnit", 3),
+                         ("PositionUnit", 3), ("VelocityUnit", 3), ("AccelerationUnit", 3),
                          ("PGearI", 4), ("PGearO", 1),
                          ("LinearVelocityUnit", 0), ("LinearAccelerationUnit", 0)]:
             ET.SubElement(u, tag).text = str(val)
 
+    # générer le fichier XML
     def generate(self):
         try:
             seq = self._build_sequence()
@@ -292,10 +280,10 @@ class TaskForm(tk.Frame):
 # ouvrir kollmorgen -CHANGER LE CHEMIN
 KOLLMORGEN_PATH = r"C:\Program Files\Kollmorgen\Workbench\Workbench.exe"
 
-SERIAL_PORT = None      # ex: "COM3". None = détection automatique de l'Arduino
+SERIAL_PORT = None
 BAUDRATE = 115200
-STOP_DELAY = 1.5        # s : piston immobile pendant ce temps => fin de procédure
-MAX_DURATION = 300      # s : sécurité, arrêt forcé au-delà
+STOP_DELAY = 1.5        # piston immobile pendant ce temps => fin de procédure
+MAX_DURATION = 300      # sécurité, arrêt forcé au-delà
 MAX_CONSOLE_LINES = 2000
 
 
@@ -307,7 +295,7 @@ os.makedirs(CSV_DIR, exist_ok=True)
 CURRENT_LOG_FILE = os.path.join(
     LOG_DIR, f"log_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.log")
 
-
+# rajout du 2e programme
 child_processes = []
 ser = None
 data_queue = queue.Queue()
@@ -511,7 +499,7 @@ def apply_freq():
         messagebox.showerror("Erreur", "La fréquence doit être un nombre.")
         return
     if f <= 0:
-        messagebox.showerror("Erreur", "La fréquence doit être > 0.")
+        messagebox.showerror("Erreur", "La fréquence doit être 0 < f < infinity.")
         return
     sample_freq = f
     print(f"Fréquence d'échantillonnage : {sample_freq} Hz")
@@ -532,7 +520,7 @@ paned_v = tk.PanedWindow(root, orient="vertical", bg="#333", sashwidth=6)
 paned_v.pack(fill="both", expand=True)
 
 # --- Haut : bouton à gauche, formulaire des tasks à droite ---
-PANEL_W, PANEL_H = 1400, 320     # <-- à ajuster à ton écran
+PANEL_W, PANEL_H = 1400, 320     # à ajuster à l'écran
 
 frame_top = tk.Frame(paned_v, bg="#2b2b3b", width=PANEL_W, height=PANEL_H)
 frame_top.grid_propagate(False)   # le contenu ne modifie plus la taille du panneau
@@ -554,14 +542,14 @@ tk.Label(header, text="Séquence de mouvement", bg="#2b2b3b", fg="white",
 # colonne vide à droite, de même largeur que le bouton, pour que le titre soit vraiment centré
 tk.Frame(header, bg="#2b2b3b", width=150).grid(row=0, column=2)
 
-# --- Formulaire centré en dessous ---
+# formulaire centré en dessous
 task_form = TaskForm(frame_top)
-task_form.grid(row=1, column=0, pady=(0, 10))   # sans sticky : centré
+task_form.grid(row=1, column=0, pady=(0, 10))
 
-# --- Taille fixe dans le PanedWindow ---
+# taille fixe dans le PanedWindow
 paned_v.add(frame_top, height=PANEL_H, minsize=PANEL_H, stretch="never")
 
-# --- Milieu : interrupteur + grande console capteurs ---
+# milieu : interrupteur + grande console capteurs
 frame_mid = tk.Frame(paned_v, bg="#0f0f1a")
 
 frame_switch = tk.Frame(frame_mid, bg="#0f0f1a")
