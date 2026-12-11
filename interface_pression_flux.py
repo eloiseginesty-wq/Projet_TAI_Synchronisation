@@ -277,8 +277,7 @@ class TaskForm(tk.Frame):
         messagebox.showinfo("OK", f"{len(seq)} tasks enregistrées :\n{path}")
 
 
-# ouvrir kollmorgen -CHANGER LE CHEMIN
-KOLLMORGEN_PATH = r"C:\Program Files\Kollmorgen\Workbench\Workbench.exe"
+KOLLMORGEN_PATH = r"C:\Program Files (x86)\Kollmorgen\Kollmorgen WorkBench 2.12.0.8547\WorkBench.exe"
 
 SERIAL_PORT = None
 BAUDRATE = 250000       # MODIFIÉ : doit être identique à Serial.begin() dans acquisition_3voies.ino
@@ -371,7 +370,14 @@ def open_program(path):
 
 
 def open_kollmorgen():
-    open_program(KOLLMORGEN_PATH)
+    try:
+        process = subprocess.Popen(
+            [KOLLMORGEN_PATH], cwd=os.path.dirname(KOLLMORGEN_PATH))
+        child_processes.append(process)
+        log("Lancement de Kollmorgen demandé.")
+    except Exception as e:
+        log(f"Impossible d'ouvrir Kollmorgen : {e}")
+        messagebox.showerror("Erreur", str(e))
 
 
 def find_arduino_port():

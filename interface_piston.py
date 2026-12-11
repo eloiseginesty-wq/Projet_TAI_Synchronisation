@@ -277,8 +277,8 @@ class TaskForm(tk.Frame):
         messagebox.showinfo("OK", f"{len(seq)} tasks enregistrées :\n{path}")
 
 
-# ouvrir kollmorgen -CHANGER LE CHEMIN
-KOLLMORGEN_PATH = r"C:\Program Files\Kollmorgen\Workbench\Workbench.exe"
+
+KOLLMORGEN_PATH = r"C:\Program Files (x86)\Kollmorgen\Kollmorgen WorkBench 2.12.0.8547\WorkBench.exe"
 
 SERIAL_PORT = None
 BAUDRATE = 115200
@@ -317,7 +317,7 @@ def log(message):
 
 def open_program(path):
     try:
-        p = subprocess.Popen([path])
+        p = subprocess.Popen([path], cwd=os.path.dirname(path))
         child_processes.append(p)
         log(f"Lancement de {os.path.basename(path)}")
     except Exception as e:
@@ -325,7 +325,11 @@ def open_program(path):
 
 
 def open_kollmorgen():
-    open_program(KOLLMORGEN_PATH)
+    print("clic reçu")
+    try:
+        subprocess.Popen([KOLLMORGEN_PATH], cwd=os.path.dirname(KOLLMORGEN_PATH))
+    except Exception as e:
+        messagebox.showerror("Erreur", str(e))
 
 
 def find_arduino_port():
@@ -532,7 +536,7 @@ header = tk.Frame(frame_top, bg="#2b2b3b")
 header.grid(row=0, column=0, sticky="ew", padx=10, pady=10)
 header.columnconfigure(1, weight=1)
 
-tk.Button(header, text="Ouvrir\nKollmorgen", command=open_kollmorgen, width=14,
+tk.Button(header, text="Ouvrir Kollmorgen", command=open_kollmorgen, width=14,
           bg="#534AB7", fg="white", font=("Arial", 16)
           ).grid(row=0, column=0, sticky="nw")
 
