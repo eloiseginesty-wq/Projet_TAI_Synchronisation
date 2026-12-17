@@ -55,6 +55,8 @@ class TaskForm(tk.Frame):
                   fg="white", font=("Arial", 12, "bold")).pack(side="right", padx=5)
         tk.Button(btns, text="Aperçu de la courbe", command=self.preview, bg="#534AB7",
                   fg="white", font=("Arial", 12, "bold")).pack(side="right", padx=5)
+        tk.Button(btns, text="Importer XML", command=self.import_xml, bg="#7A3E9D",
+                  fg="white", font=("Arial", 12, "bold")).pack(side="right", padx=5)
 
     #construction de l'interface
     def _column_title(self, parent, text):
@@ -108,6 +110,27 @@ class TaskForm(tk.Frame):
             return None
 
     #actions des boutons
+    def import_xml(self):
+        """Charge une séquence XML dans tous les champs de l'interface."""
+        path = filedialog.askopenfilename(
+            defaultextension=".xml", filetypes=[("Fichier XML", "*.xml")],
+            title="Importer une séquence XML")
+        if not path:
+            return
+        try:
+            valeurs, nb_cycles = logique.importer_xml(path)
+        except ValueError as exc:
+            messagebox.showerror("Import XML", str(exc))
+            return
+
+        for key, champs in valeurs.items():
+            for field, value in champs.items():
+                self.vars[key][field].set(value)
+        self.nb_cycles.set(str(nb_cycles))
+        messagebox.showinfo(
+            "Import XML",
+            f"Séquence importée : {nb_cycles} cycle(s)\n{path}")
+
     def preview(self):
         seq = self._sequence()
         if seq is None:

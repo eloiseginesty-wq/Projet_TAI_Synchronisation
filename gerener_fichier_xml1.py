@@ -1,6 +1,7 @@
 #CREATION D'UN FICHIER XML EXPLOITABLE PAR KOLLMORGEN, APERCU DES COURBES
 
 import xml.etree.ElementTree as ET
+import re
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -255,3 +256,122 @@ def generer_xml(seq, chemin):
     ET.indent(tree)   # Python 3.9+
     tree.write(chemin, encoding="utf-8")
     return len(seq)
+
+
+def _valeur_task(task, tag):
+    element = task.find(tag)
+    if element is None:
+        element = next(
+            (child for child in task.iter()
+             if child.tag.rsplit("}", 1)[-1] == tag),
+            None,
+        )
+    if element is None or element.text is None:
+        raise ValueError(f"Balise XML manquante : {tag}.")
+    return element.text.strip()
+
+
+def importer_xml(chemin):
+    """Lit un XML produit par cette interface et retourne valeurs, nombre de cycles.
+
+    Les valeurs utilisent le même format que construire_sequence().
+    """
+    try:
+        root = ET.parse(chemin).getroot()
+    except ET.ParseError as exc:
+        raise ValueError(f"Fichier XML invalide : {exc}")
+    except OSError as exc:
+        raise ValueError(f"Impossible de lire le fichier XML : {exc}")
+
+    tasks = [
+        task for task in root.iter()
+        if task.tag.rsplit("}", 1)[-1] == "MotionTask"
+    ]
+    if not tasks:
+        raise ValueError("Aucune MotionTask trouvée dans le fichier XML.")
+
+    tasks_triees = []
+    for task in tasks:
+        try:
+            numero = int(_valeur_task(task, "Number"))
+        except (ValueError, TypeError):
+            numero = 0
+        tasks_triees.append((numero, task))
+    tasks_triees.sort(key=lambda item: item[0])
+
+    def lire_task(prefixe):
+        correspondantes = [
+            task for _, task in tasks_triees
+            if (_valeur_task(task, "Name") or "").startswith(prefixe)
+        ]
+        if not correspondantes:
+            return None
+        return correspondantes[0]
+
+    def lire_numeriques(task, pos_tag, vel_tag, acc_tag):
+        try:
+            pos = float(_valeur_task(task, pos_tag).replace(",", "."))
+            vel = float(_valeur_task(task, vel_tag).replace(",", "."))
+            acc = float(_valeur_task(task, acc_tag).replace(",", "."))
+        except ValueError:
+            raise ValueError("Le fichier contient une position, vitesse ou accélération invalide.")
+        if vel <= 0 or acc <= 0:
+            raise ValueError("La vitesse et l'accélération doivent être strictement positives.")
+        return {
+            "pos": f"{pos:.3f}",
+            "vel": f"{vel:.3f}",
+            "acc": f"{acc:.3f}",
+        }
+
+    def duree_pause(task):
+        if task is None:
+            return "0"
+        try:
+            delai = float(_valeur_task(task, "NextMotionTaskDelay").replace(",", "."))
+        except (ValueError, AttributeError):
+            delai = 0.0
+        units = ""
+        try:
+            units = _valeur_task(task, "NextMotionTaskDelayUnits").lower()
+        except ValueError:
+            pass
+        if "s" in units and "ms" not in units:
+            delai *= 1000
+        return f"{delai / 1000:.3f}".rstrip("0").rstrip(".")
+
+    def nombre_cycles():
+        numeros = []
+        for _, task in tasks_triees:
+            name = _valeur_task(task, "Name")
+            match = re.search(r"_([0-9]+)$", name)
+            if match:
+                numeros.append(int(match.group(1)))
+        return max(numeros) if numeros else 1
+
+    pre = lire_task(NAME_PREFIX["pre"])
+    plateau_pre = lire_task(NAME_PREFIX["plat_pre"])
+    montee = lire_task(NAME_PREFIX["montee"])
+    descente = lire_task(NAME_PREFIX["descente"])
+    redescente = lire_task(NAME_PREFIX["redesc"])
+
+    if pre is None or montee is None or descente is None or redescente is None:
+        raise ValueError(
+            "Format non reconnu : les noms Pregonflement, Montee, Descente "
+            "et Redescente doivent être présents."
+        )
+
+    # Les plateaux sont stockés comme délai sur la task précédente.
+    duree_plateau_pre = duree_pause(pre)
+    duree_plateau_h = duree_pause(montee)
+    duree_plateau_b = duree_pause(descente)
+
+    valeurs = {
+        "pre": lire_numeriques(pre, "Position", "Velocity", "Acceleration"),
+        "plat_pre": {"duree": duree_plateau_pre},
+        "montee": lire_numeriques(montee, "Position", "Velocity", "Acceleration"),
+        "plat_h": {"duree": duree_plateau_h},
+        "descente": lire_numeriques(descente, "Position", "Velocity", "Acceleration"),
+        "plat_b": {"duree": duree_plateau_b},
+        "redesc": lire_numeriques(redescente, "Position", "Velocity", "Acceleration"),
+    }
+    return valeurs, nombre_cycles()
