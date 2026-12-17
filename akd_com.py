@@ -1,19 +1,9 @@
-"""
-Communication avec un variateur Kollmorgen AKD par Ethernet (Telnet, port 23),
-comme le Terminal de WorkBench.
-
-Exemple :
-    from akd_com import AKD
-    with AKD("192.168.0.10") as drv:
-        drv.configurer_pause(0, 1, 3000)   # pause de 3 s entre tâche 0 et 1
-        drv.lancer_tache(0)
-"""
-
 import socket
 import time
 
 IAC, DONT, DO, WONT, WILL, SB, SE = 255, 254, 253, 252, 251, 250, 240
 PROMPT = b"-->"
+
 
 
 class AKDError(Exception):
@@ -25,11 +15,11 @@ class AKD:
         self.ip, self.port, self.timeout = ip, port, timeout
         self.sock = None
 
-    # ---------- connexion ----------
+    #connexion
     def connect(self):
         self.sock = socket.create_connection((self.ip, self.port), self.timeout)
         self.sock.settimeout(self.timeout)
-        self._lire_jusqu_au_prompt()          # vide le message d'accueil
+        self._lire_jusqu_au_prompt()
 
     def close(self):
         if self.sock:
@@ -43,9 +33,8 @@ class AKD:
     def __exit__(self, *exc):
         self.close()
 
-    # ---------- bas niveau ----------
+
     def _filtrer_telnet(self, data):
-        """Retire les séquences de négociation Telnet et y répond par un refus."""
         out = bytearray()
         i = 0
         while i < len(data):
@@ -84,7 +73,6 @@ class AKD:
             buf += self._filtrer_telnet(morceau)
         return buf.decode("ascii", errors="replace")
 
-    # ---------- commandes ----------
     def envoyer(self, commande):
         """Envoie une commande et renvoie la réponse (sans écho ni prompt)."""
         self.sock.sendall(commande.encode("ascii") + b"\r\n")
@@ -128,6 +116,36 @@ class AKD:
         """Pause entre chaque tâche de `premiere` à `derniere` (la dernière n'enchaîne pas)."""
         for n in range(premiere, derniere):
             self.configurer_pause(n, n + 1, delai_ms)
+
+    def envoyer_sequence(self, taches, effacer_tout=False):
+        #Écrit la séquence dans le variateur (tâches 0, 1, 2...).
+
+        if not taches:
+            raise ValueError("Séquence vide")
+        for i, t in enumerate(taches):
+            for cle in ("vel", "acc", "dec"):
+                if t[cle] <= 0:
+                    raise ValueError(f"Tâche {i} ({t['nom']}) : {cle} doit être > 0 "
+                                     "(0 fait échouer MT.SET)")
+            if not 0 <= t["pause_ms"] <= 65535:
+                raise ValueError(f"Tâche {i} ({t['nom']}) : pause hors limites (0 à 65535 ms)")
+
+        if effacer_tout:
+            self.envoyer("MT.CLEAR -1")
+        dernier = len(taches) - 1
+        # De la dernière à la première : la tâche suivante existe déjà quand on
+        # règle MT.MTNEXT de la précédente.
+        for i in range(dernier, -1, -1):
+            t = taches[i]
+            self.envoyer(f"MT.NUM {i}")
+            self.envoyer(f"MT.P {t['pos']:.3f}")
+            self.envoyer(f"MT.V {t['vel']:.3f}")
+            self.envoyer(f"MT.ACC {t['acc']:.3f}")
+            self.envoyer(f"MT.DEC {t['dec']:.3f}")
+            self.envoyer(f"MT.CNTL {t['cntl']}")
+            self.envoyer(f"MT.MTNEXT {i + 1 if i < dernier else 0}")
+            self.envoyer(f"MT.TNEXT {t['pause_ms'] if i < dernier else 0}")
+            self.envoyer("MT.SET")
 
     def lancer_tache(self, numero):
         self.envoyer(f"MT.MOVE {numero}")

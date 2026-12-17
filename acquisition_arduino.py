@@ -9,18 +9,21 @@ En ligne de commande :
 Depuis l'interface (la frequence vient de l'utilisateur) :
     from acquisition_arduino import enregistrer
     enregistrer("COM3", freq_hz, duree_s, "mesure.csv", on_echantillon=ma_fonction)
-
-Installation : pip install pyserial
 """
 import argparse
 import csv
 import time
+import threading
+import queue
+import os
+from datetime import datetime
+import serial.tools.list_ports
 
 import serial  # pyserial
 
-BAUD = 250000        # identique a Serial.begin() dans le sketch
-VCC = 5.0            # tension reelle de la broche 5V de l'Uno (a mesurer au multimetre)
-FREQ_MAX_HZ = 500    # limite du sketch
+BAUD = 250000        #réglage Arduino
+VCC = 5.0            #tension reelle de la broche 5V de l'Uno
+FREQ_MAX_HZ = 500    #limite de frequence
 
 VOIES = ["flow", "pression1", "pression2"]   # ordre = A0, A1, A2
 
@@ -31,9 +34,8 @@ PONTS = {
     "pression2": None,
 }
 
-
+#Tension a la sortie du capteur, retrouvee a partir de la lecture de l'ADC (0-1023)
 def adc_vers_volts(adc, pont):
-    """Tension a la sortie du capteur, retrouvee a partir de la lecture de l'ADC (0-1023)."""
     if pont is None:
         return adc / 1023 * VCC
     r1, r2, r3 = pont
@@ -41,10 +43,20 @@ def adc_vers_volts(adc, pont):
     return VCC * (adc / 1023 * (g1 + g2 + g3) - g2) / g1
 
 
+def trouver_port_arduino(port_fixe=None):
+    if port_fixe:
+        return port_fixe
+    for port in serial.tools.list_ports.comports():
+        description = (port.description or "").lower()
+        if "arduino" in description or "ch340" in description or "usb serial" in description:
+            return port.device
+    return None
+
+
 class Arduino:
     def __init__(self, port):
         self.ser = serial.Serial(port, BAUD, timeout=0.2)
-        time.sleep(2)  # l'Uno redemarre a l'ouverture du port serie
+        time.sleep(2)  #l'Uno redemarre a l'ouverture du port serie
         self.ser.reset_input_buffer()
 
     def _envoyer(self, texte):
@@ -87,12 +99,320 @@ class Arduino:
         self.ser.close()
 
 
-def enregistrer(port, freq_hz, duree_s, fichier, on_echantillon=None):
-    """Lance une acquisition de duree_s secondes a freq_hz et ecrit le CSV.
+class Acquisition3Voies:
 
-    on_echantillon(t_s, volts) est appele a chaque mesure (volts = dict voie -> tension),
-    par exemple pour tracer en direct. Retourne (nombre d'echantillons, frequence appliquee).
-    """
+    def __init__(self, port, freq_hz, fichier, on_statut=None, on_echantillon=None):
+        self.port = port
+        self.freq_hz = int(round(freq_hz))
+        self.fichier = fichier
+        self.on_statut = on_statut
+        self.on_echantillon = on_echantillon
+        self._arduino = None
+        self._thread = None
+        self._stop_requested = False
+        self._stop_deadline = None
+        self.running = False
+        self.count = 0
+
+    def _statut(self, texte):
+        if self.on_statut:
+            self.on_statut(texte)
+
+    #démarrer l'acquisition
+    def start(self):
+        if not 1 <= self.freq_hz <= FREQ_MAX_HZ:
+            raise ValueError(f"Frequence hors limites (1 a {FREQ_MAX_HZ} Hz)")
+        self._stop_requested = False
+        self._stop_deadline = None
+        self.running = True
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    #stopper l'acquisition
+    def stop(self):
+        self._stop_requested = True
+        self._stop_deadline = time.time() + 5
+        if self.running and self._arduino:
+            try:
+                self._arduino.arreter()
+            except Exception as exc:
+                self._statut(f"Erreur d'arret : {exc}")
+
+    def is_alive(self):
+        return self.running
+
+    #acquisition des données et enregistrement du fichier CSV
+    def _run(self):
+        try:
+            self._arduino = Arduino(self.port)
+            freq_reelle = self._arduino.configurer(self.freq_hz)
+            if freq_reelle != self.freq_hz:
+                self._statut(f"Attention : demande {self.freq_hz} Hz, appliquee {freq_reelle} Hz")
+
+            with open(self.fichier, "w", newline="", encoding="utf-8") as fichier:
+                writer = csv.writer(fichier, delimiter=";")
+                writer.writerow(["temps_s"] + [f"adc_{v}" for v in VOIES] + [f"{v}_V" for v in VOIES])
+                self._arduino.demarrer()
+                self._statut(f"Acquisition 3 voies demarree a {freq_reelle} Hz")
+
+                while self.running:
+                    if self._stop_deadline and time.time() >= self._stop_deadline:
+                        self._statut("Delai d'arret depasse : Arduino sans reponse")
+                        break
+                    resultat = self._arduino.lire()
+                    if resultat is None:
+                        continue
+                    genre, contenu = resultat
+                    if genre == "message":
+                        if contenu.startswith("#ERR"):
+                            self._statut(f"Arduino : {contenu}")
+                            break
+                        if contenu.startswith("#STOP"):
+                            self._statut(contenu)
+                            break
+                        continue
+
+                    t_us, adcs = contenu
+                    volts = [adc_vers_volts(adc, PONTS[voie])
+                             for adc, voie in zip(adcs, VOIES)]
+                    t_s = t_us / 1e6
+                    writer.writerow([f"{t_s:.6f}"] + adcs + [f"{v:.4f}" for v in volts])
+                    self.count += 1
+                    if self.count % 200 == 0:
+                        fichier.flush()
+                    if self.on_echantillon:
+                        self.on_echantillon(t_s, dict(zip(VOIES, volts)))
+        except Exception as exc:
+            self._statut(f"Erreur acquisition 3 voies : {exc}")
+        finally:
+            if self._arduino:
+                try:
+                    self._arduino.fermer()
+                except Exception:
+                    pass
+            self.running = False
+            self._statut(f"CSV enregistre : {self.fichier} ({self.count} lignes)")
+            self._statut("FIN")
+
+#Gère toute la communication Arduino et tous les fichiers CSV
+class GestionnaireAcquisition :
+    def __init__(self, csv_dir, port_fixe=None, baud=BAUD):
+        self.csv_dir = csv_dir
+        self.port_fixe = port_fixe
+        self.baud = baud
+        self.events = queue.Queue()
+        self.ser = None
+        self.running_reader = False
+        self.legacy_acquiring = False
+        self.acq3 = False
+        self.acq3_controller = None
+        self.legacy_rows = []
+        self.legacy_t0 = 0.0
+        self.has_moved = False
+        self.still_since = None
+
+    def event(self, kind, *values):
+        self.events.put((kind,) + values)
+
+    def poll_event(self):
+        try:
+            return self.events.get_nowait()
+        except queue.Empty:
+            return None
+
+    def connecter(self):
+        port = trouver_port_arduino(self.port_fixe)
+        if port is None:
+            self.event("status", "Aucune carte Arduino détectée. Branchez-la puis relancez.")
+            return False
+        try:
+            self.ser = serial.Serial(port, self.baud, timeout=0.5)
+            time.sleep(2)
+            self.running_reader = True
+            threading.Thread(target=self._lire_legacy, daemon=True).start()
+            self.event("status", f"Arduino connecté sur {port}")
+            return True
+        except Exception as exc:
+            self.event("status", f"Erreur de connexion Arduino : {exc}")
+            return False
+
+    def deconnecter(self):
+        self.running_reader = False
+        if self.ser is not None:
+            try:
+                if self.ser.is_open:
+                    self.ser.close()
+            except Exception:
+                pass
+        self.ser = None
+
+    def envoyer(self, command):
+        if self.ser is None or not self.ser.is_open:
+            self.event("status", "Arduino non connecté.")
+            return False
+        try:
+            self.ser.write((command + "\n").encode("utf-8"))
+            return True
+        except Exception as exc:
+            self.event("status", f"Erreur d'envoi : {exc}")
+            return False
+
+    def declencher(self):
+        """Envoie exactement la lettre g, sans saut de ligne."""
+        if self.ser is None or not self.ser.is_open:
+            self.event("status", "Arduino non connecté.")
+            return False
+        try:
+            self.ser.write(b"g")
+            self.event("status", "Trigger g envoyé à l'Arduino.")
+            return True
+        except Exception as exc:
+            self.event("status", f"Erreur d'envoi du trigger g : {exc}")
+            return False
+
+    def _lire_legacy(self):
+        while self.running_reader and self.ser is not None:
+            try:
+                line = self.ser.readline().decode("utf-8", errors="ignore").strip()
+                if not line:
+                    continue
+                if line.startswith("#"):
+                    self.event("status", line)
+                    continue
+                parts = line.split(",")
+                if len(parts) == 3:
+                    pression, flux, mouvement = float(parts[0]), float(parts[1]), int(parts[2])
+                    self.event("legacy", pression, flux, mouvement)
+                    if self.legacy_acquiring:
+                        now = time.time()
+                        self.legacy_rows.append((round(now - self.legacy_t0, 4),
+                                                 pression, flux, mouvement))
+                        if mouvement:
+                            self.has_moved = True
+                            self.still_since = None
+                        elif self.has_moved:
+                            if self.still_since is None:
+                                self.still_since = now
+                            elif now - self.still_since >= 1.5:
+                                self.stop_legacy("piston arrêté")
+                        if self.legacy_acquiring and now - self.legacy_t0 > 300:
+                            self.stop_legacy("durée maximale atteinte")
+                elif len(parts) == 4:
+                    self.event("status", "Format 4 voies : utilisez le bouton Acquisition 3 voies.")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            except Exception as exc:
+                self.event("error", str(exc))
+                break
+
+    def start_legacy(self):
+        if self.acq3:
+            self.event("warning", "Arrêtez d'abord l'acquisition 3 voies.")
+            return False
+        if not self.declencher():
+            return False
+        if not self.envoyer("T1"):
+            return False
+        self.legacy_rows = []
+        self.has_moved = False
+        self.still_since = None
+        self.legacy_t0 = time.time()
+        self.legacy_acquiring = True
+        self.event("legacy_state", True)
+        self.event("status", "Trigger envoyé. Enregistrement en cours...")
+        return True
+
+    def stop_legacy(self, reason="arrêt manuel"):
+        if not self.legacy_acquiring:
+            return
+        self.legacy_acquiring = False
+        self.envoyer("T0")
+        self.event("legacy_state", False)
+        self.event("status", f"Procédure terminée ({reason}).")
+        self._save_legacy_csv()
+
+    #enregistrer fichier csv
+    def _save_legacy_csv(self):
+        if not self.legacy_rows:
+            self.event("status", "Aucune donnée à enregistrer.")
+            return
+        name = f"mesure_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.csv"
+        path = os.path.join(self.csv_dir, name)
+        try:
+            os.makedirs(self.csv_dir, exist_ok=True)
+            with open(path, "w", newline="", encoding="utf-8") as fichier:
+                writer = csv.writer(fichier, delimiter=";")
+                writer.writerow(["temps_s", "pression", "flux", "piston_en_mouvement"])
+                writer.writerows(self.legacy_rows)
+            self.event("status", f"CSV enregistré : {path} ({len(self.legacy_rows)} lignes)")
+        except Exception as exc:
+            self.event("status", f"Erreur d'enregistrement CSV : {exc}")
+
+    #acquisition 3 voies
+    def start_acq3(self, freq_hz):
+        if self.acq3:
+            return False
+        if self.legacy_acquiring:
+            self.event("warning", "Arrêtez d'abord la procédure TRIGGER en cours.")
+            return False
+        port = trouver_port_arduino(self.port_fixe)
+        if port is None:
+            self.event("status", "Aucune carte Arduino détectée.")
+            return False
+
+        base = f"acq3voies_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}"
+        path = os.path.join(self.csv_dir, base + ".csv")
+        k = 2
+        while os.path.exists(path):
+            path = os.path.join(self.csv_dir, f"{base}_{k}.csv")
+            k += 1
+
+        self.deconnecter()
+        self.acq3 = True
+        self.acq3_controller = Acquisition3Voies(
+            port,
+            freq_hz,
+            path,
+            on_statut=lambda texte: self.event("acq3_status", texte),
+            on_echantillon=lambda t, volts: self.event("acq3_sample", t, volts),
+        )
+        try:
+            self.acq3_controller.start()
+        except Exception as exc:
+            self.acq3 = False
+            self.acq3_controller = None
+            self.event("status", f"Impossible de démarrer l'acquisition : {exc}")
+            self.connecter()
+            return False
+        self.event("acq3_state", True)
+        self.event("status", f"Acquisition 3 voies demandée à {freq_hz} Hz -> {path}")
+        return True
+
+    def stop_acq3(self, reason="arrêt manuel"):
+        if self.acq3 and self.acq3_controller:
+            self.acq3_controller.stop()
+            self.event("status", f"Arrêt de l'acquisition 3 voies demandé ({reason}).")
+
+    def finish_acq3(self):
+        if not self.acq3:
+            return
+        self.acq3 = False
+        self.acq3_controller = None
+        self.event("acq3_state", False)
+        self.connecter()
+
+    def fermer(self):
+        if self.legacy_acquiring:
+            self.stop_legacy("fermeture de la fenêtre")
+        if self.acq3:
+            self.stop_acq3("fermeture de la fenêtre")
+            self.finish_acq3()
+        self.running_reader = False
+        self.deconnecter()
+
+
+def enregistrer(port, freq_hz, duree_s, fichier, on_echantillon=None):
+    """Lance une acquisition de duree_s secondes a freq_hz et ecrit le CSV."""
     freq = int(round(freq_hz))
     if not 1 <= freq <= FREQ_MAX_HZ:
         raise ValueError(f"Frequence hors limites (1 a {FREQ_MAX_HZ} Hz)")
@@ -118,7 +438,7 @@ def enregistrer(port, freq_hz, duree_s, fichier, on_echantillon=None):
                 msg = arduino.lire()
                 if msg is None:
                     if arret_envoye and time.time() - t_debut > duree_s + 5:
-                        break  # securite : #STOP jamais recu
+                        break  # securite si #STOP jamais recu
                     continue
                 genre, contenu = msg
                 if genre == "message":
@@ -137,7 +457,7 @@ def enregistrer(port, freq_hz, duree_s, fichier, on_echantillon=None):
                     on_echantillon(t_us / 1e6, dict(zip(VOIES, volts)))
     finally:
         try:
-            arduino.arreter()  # sans effet si l'acquisition est deja arretee
+            arduino.arreter()  #sans effet si l'acquisition est deja arretee
         except Exception:
             pass
         arduino.fermer()
