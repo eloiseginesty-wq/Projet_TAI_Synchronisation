@@ -147,6 +147,11 @@ class AKD:
             self.envoyer(f"MT.TNEXT {t['pause_ms'] if i < dernier else 0}")
             self.envoyer("MT.SET")
 
+    def envoyer_et_executer_sequence(self, taches, effacer_tout=False):
+        """Écrit la séquence puis lance sa première tâche."""
+        self.envoyer_sequence(taches, effacer_tout=effacer_tout)
+        self.lancer_tache(0)
+
     def lancer_tache(self, numero):
         self.envoyer(f"MT.MOVE {numero}")
 

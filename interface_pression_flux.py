@@ -10,6 +10,7 @@ import acquisition_arduino
 from matplotlib.figure import Figure  #pour l'aperçu du trajet du verin
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 import threading
+import traceback
 from akd_com import AKD, AKDError
 
 #Fonctions partie haute de l'interface
@@ -157,21 +158,21 @@ class TaskForm(tk.Frame):
         messagebox.showinfo("OK", f"{n} tasks enregistrées :\n{path}")
 
     def send_to_akd(self):
-        """Écrit la séquence (pauses comprises) directement dans le variateur."""
+        """Écrit puis exécute la séquence directement dans le variateur."""
         seq = self._sequence()
         if seq is None:
             return
         if not messagebox.askyesno(
                 "Envoyer à l'AKD",
                 f"Écrire {len(seq)} tasks dans le variateur ({AKD_IP}) ?\n\n"
-                "L'axe doit être à l'arrêt. Les tasks de même numéro seront remplacées."):
+                "L'axe doit être à l'arrêt. Les tasks seront remplacées puis la séquence sera exécutée."):
             return
 
         def travail():
             try:
                 with AKD(AKD_IP) as drv:
-                    drv.envoyer_sequence(seq)
-                msg = f"{len(seq)} tasks envoyées à l'AKD ({AKD_IP})"
+                    drv.envoyer_et_executer_sequence(seq)
+                msg = f"{len(seq)} tasks envoyées et exécutées sur l'AKD ({AKD_IP})"
             except (AKDError, OSError, ValueError) as e:
                 msg = f"Erreur AKD : {e}"
             self.after(0, lambda: log(msg))
@@ -205,10 +206,14 @@ def open_kollmorgen():
         messagebox.showerror("Erreur", str(e))
 
 def toggle_trigger():
+    log("[diag] clic sur TRIGGER")
     if gestionnaire.legacy_acquiring:
         gestionnaire.stop_legacy("arrêt manuel")
     else:
-        gestionnaire.start_legacy()
+        f = read_freq()                  #la frequence saisie est envoyee a l'Arduino
+        if f is None:
+            return
+        gestionnaire.start_legacy(f)
 
 
 def process_data():
@@ -226,25 +231,14 @@ def process_data():
             messagebox.showwarning("Acquisition en cours", item[1])
         elif kind == "legacy_state":
             if item[1]:
-                btn_trigger.config(text="TRIGGER ON\n(cliquer pour arrêter)", bg="#047913")
+                btn_trigger.config(
+                    text="TRIGGER + ACQUISITION\nEN COURS\n(cliquer pour arrêter)",
+                    bg="#047913")
             else:
-                btn_trigger.config(text="TRIGGER OFF\n(cliquer pour démarrer)", bg="#F90303")
+                btn_trigger.config(
+                    text="TRIGGER + ACQUISITION\n3 VOIES\n(cliquer pour démarrer)",
+                    bg="#F90303")
         elif kind == "legacy":
-            _, pression, flux, mouv = item
-            console_data.insert(
-                tk.END, f"P = {pression:9.2f}   |   F = {flux:9.2f}   |   piston : "
-                        f"{'EN MOUVEMENT' if mouv else 'arrêté'}\n")
-            console_data.see(tk.END)
-        elif kind == "acq3_status":
-            log(item[1])
-            if item[1] == "FIN":
-                gestionnaire.finish_acq3()
-        elif kind == "acq3_state":
-            if item[1]:
-                btn_3.config(text=BTN3_ON_TEXT, bg=BTN3_ON_BG)
-            else:
-                btn_3.config(text=BTN3_OFF_TEXT, bg=BTN3_OFF_BG)
-        elif kind == "acq3_sample":
             _, t_s, volts = item
             console_data.insert(
                 tk.END,
@@ -252,7 +246,6 @@ def process_data():
                 f"P1 = {volts['pression1']:6.3f} V   |   "
                 f"P2 = {volts['pression2']:6.3f} V\n")
             console_data.see(tk.END)
-
         if int(console_data.index("end-1c").split(".")[0]) > MAX_CONSOLE_LINES:
             console_data.delete("1.0", "500.0")
     root.after(20, process_data)
@@ -296,26 +289,6 @@ def read_freq():
     return f
 
 
-def start_acq3():
-    if gestionnaire.acq3:
-        return
-    f = read_freq()
-    if f is None:
-        return
-    gestionnaire.start_acq3(f)
-
-
-def stop_acq3(reason):
-    gestionnaire.stop_acq3(reason)
-
-
-def action_3():
-    if gestionnaire.acq3:
-        stop_acq3("arret manuel")
-    else:
-        start_acq3()
-
-
 sample_freq = 10
 
 def apply_freq():
@@ -333,17 +306,14 @@ BG = "#2b2b3b"
 BG_BLOCK = "#363650"
 
 AKD_IP = "192.168.0.1"   #IP du variateur
+SERIAL_PORT = "COM14"    #port série de l'Arduino
+BAUDRATE = 250000        #identique à Serial.begin() dans le sketch Arduino
 KOLLMORGEN_PATH = r"C:\Program Files (x86)\Kollmorgen\Kollmorgen WorkBench 2.12.0.8547\WorkBench.exe"
 MAX_CONSOLE_LINES = 2000
 
 #Acquisition 3 voies
 FREQ_MIN = 1              
 FREQ_MAX = 500           # limites du sketch Arduino
-BTN3_OFF_TEXT = "ACQUISITION\n3 VOIES\n(cliquer pour démarrer)"
-BTN3_OFF_BG = "#1D9E75"
-BTN3_ON_TEXT = "ACQUISITION EN COURS\n(cliquer pour arrêter)"
-BTN3_ON_BG = "#E67E22"
-
 PARENT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 LOG_DIR = os.path.join(PARENT_DIR, "log_history")
@@ -359,7 +329,8 @@ CURRENT_LOG_FILE = os.path.join(
 )
 
 child_processes = []
-gestionnaire = acquisition_arduino.GestionnaireAcquisition(CSV_DIR)
+gestionnaire = acquisition_arduino.GestionnaireAcquisition(
+    CSV_DIR, port_fixe=SERIAL_PORT, baud=BAUDRATE)
 
 #partie esthétique de l'interface
 root = tk.Tk()
@@ -431,17 +402,13 @@ tk.Button(frame_freq, text="Appliquer", command=apply_freq,
           bg="#534AB7", fg="white", font=("Arial", 12, "bold")
           ).pack(side="left", padx=(10, 0))
 
-#TRIGGER
-btn_trigger = tk.Button(frame_switch, text="TRIGGER\n(cliquer pour démarrer)",
-                        command=toggle_trigger, width=18, height=2,
+#TRIGGER + acquisition 3 voies
+btn_trigger = tk.Button(
+                        frame_switch,
+                        text="TRIGGER + ACQUISITION\n3 VOIES\n(cliquer pour démarrer)",
+                        command=toggle_trigger, width=18, height=3,
                         bg="#F90303", fg="white", font=("Arial", 15, "bold"))
 btn_trigger.pack(side="top", pady=(10, 0))
-
-#acquisition 3 voies
-btn_3 = tk.Button(frame_switch, text=BTN3_OFF_TEXT, command=action_3,
-                  width=18, height=3,
-                  bg=BTN3_OFF_BG, fg="white", font=("Arial", 15, "bold"))
-btn_3.pack(side="top", pady=(10, 0))
 
 frame_data = tk.Frame(frame_mid, bg="#0f0f1a")
 frame_data.pack(side="left", fill="both", expand=True, padx=10, pady=15)
@@ -461,6 +428,12 @@ console_log = tk.Text(frame_bottom, bg="#0f0f1a", fg="white", relief="flat", hei
 console_log.pack(fill="both", expand=True)
 paned_v.add(frame_bottom, height=150)
 
+def _erreur_tk(exc, val, tb):
+    log("[diag] ERREUR INTERFACE :\n" + "".join(traceback.format_exception(exc, val, tb)))
+root.report_callback_exception = _erreur_tk
+
+log(f"[diag] acquisition_arduino chargé depuis : {acquisition_arduino.__file__}")
+log(f"[diag] port demandé : {SERIAL_PORT!r}")
 gestionnaire.connecter()
 process_data()
 root.mainloop()

@@ -17,8 +17,6 @@ import threading
 import queue
 import os
 from datetime import datetime
-import serial.tools.list_ports
-
 import serial  # pyserial
 
 BAUD = 250000        #réglage Arduino
@@ -43,16 +41,6 @@ def adc_vers_volts(adc, pont):
     return VCC * (adc / 1023 * (g1 + g2 + g3) - g2) / g1
 
 
-def trouver_port_arduino(port_fixe=None):
-    if port_fixe:
-        return port_fixe
-    for port in serial.tools.list_ports.comports():
-        description = (port.description or "").lower()
-        if "arduino" in description or "ch340" in description or "usb serial" in description:
-            return port.device
-    return None
-
-
 class Arduino:
     def __init__(self, port):
         self.ser = serial.Serial(port, BAUD, timeout=0.2)
@@ -75,7 +63,7 @@ class Arduino:
         raise TimeoutError("Pas de reponse de l'Arduino : verifier le port et le sketch")
 
     def demarrer(self):
-        self._envoyer("S")
+        self._envoyer("g")
 
     def arreter(self):
         self._envoyer("X")
@@ -208,8 +196,8 @@ class GestionnaireAcquisition :
         self.acq3_controller = None
         self.legacy_rows = []
         self.legacy_t0 = 0.0
-        self.has_moved = False
-        self.still_since = None
+        self.legacy_started = False      ##START recu de l'Arduino
+        self.legacy_deadline = None      #echeance d'attente du #STOP apres un X
 
     def event(self, kind, *values):
         self.events.put((kind,) + values)
@@ -221,9 +209,9 @@ class GestionnaireAcquisition :
             return None
 
     def connecter(self):
-        port = trouver_port_arduino(self.port_fixe)
-        if port is None:
-            self.event("status", "Aucune carte Arduino détectée. Branchez-la puis relancez.")
+        port = self.port_fixe
+        if not port:
+            self.event("status", "Port série Arduino non configuré.")
             return False
         try:
             self.ser = serial.Serial(port, self.baud, timeout=0.5)
@@ -252,6 +240,7 @@ class GestionnaireAcquisition :
             return False
         try:
             self.ser.write((command + "\n").encode("utf-8"))
+            self.event("status", f"[diag] envoyé : {command!r}")
             return True
         except Exception as exc:
             self.event("status", f"Erreur d'envoi : {exc}")
@@ -263,8 +252,9 @@ class GestionnaireAcquisition :
             self.event("status", "Arduino non connecté.")
             return False
         try:
-            self.ser.write(b"g")
-            self.event("status", "Trigger g envoyé à l'Arduino.")
+            n = self.ser.write(b"g")
+            self.ser.flush()
+            self.event("status", f"[diag] 'g' envoyé sur {self.ser.port} @ {self.ser.baudrate} bauds ({n} octet)")
             return True
         except Exception as exc:
             self.event("status", f"Erreur d'envoi du trigger g : {exc}")
@@ -272,61 +262,96 @@ class GestionnaireAcquisition :
 
     def _lire_legacy(self):
         while self.running_reader and self.ser is not None:
+            ser = self.ser
+            if ser is None:
+                break
             try:
-                line = self.ser.readline().decode("utf-8", errors="ignore").strip()
+                now = time.time()
+                if self.legacy_acquiring:
+                    if self.legacy_deadline is not None and now >= self.legacy_deadline:
+                        self.event("status", "Pas de #STOP recu de l'Arduino : enregistrement cloture.")
+                        self._finir_legacy("delai d'arret depasse")
+                    elif self.legacy_deadline is None and now - self.legacy_t0 > 300:
+                        self.stop_legacy("duree maximale atteinte")
+
+                line = ser.readline().decode("utf-8", errors="ignore").strip()
                 if not line:
                     continue
                 if line.startswith("#"):
                     self.event("status", line)
+                    self._traiter_message(line)
                     continue
+
                 parts = line.split(",")
-                if len(parts) == 3:
-                    pression, flux, mouvement = float(parts[0]), float(parts[1]), int(parts[2])
-                    self.event("legacy", pression, flux, mouvement)
-                    if self.legacy_acquiring:
-                        now = time.time()
-                        self.legacy_rows.append((round(now - self.legacy_t0, 4),
-                                                 pression, flux, mouvement))
-                        if mouvement:
-                            self.has_moved = True
-                            self.still_since = None
-                        elif self.has_moved:
-                            if self.still_since is None:
-                                self.still_since = now
-                            elif now - self.still_since >= 1.5:
-                                self.stop_legacy("piston arrêté")
-                        if self.legacy_acquiring and now - self.legacy_t0 > 300:
-                            self.stop_legacy("durée maximale atteinte")
-                elif len(parts) == 4:
-                    self.event("status", "Format 4 voies : utilisez le bouton Acquisition 3 voies.")
-            except (ValueError, UnicodeDecodeError):
+                if len(parts) != 4:
+                    self.event("status", f"[diag] ligne ignorée : {line!r}")
+                    continue
+                t_us, *adcs = (int(x) for x in parts)      #format : temps_us,adc_a0,adc_a1,adc_a2
+                if not self.legacy_acquiring:
+                    continue
+                volts = [adc_vers_volts(adc, PONTS[voie]) for adc, voie in zip(adcs, VOIES)]
+                t_s = t_us / 1e6
+                self.legacy_rows.append([f"{t_s:.6f}"] + adcs + [f"{v:.4f}" for v in volts])
+                self.event("legacy", t_s, dict(zip(VOIES, volts)))
+            except (ValueError, UnicodeDecodeError) as exc:
+                self.event("status", f"[diag] ligne illisible : {exc}")
                 continue
             except Exception as exc:
                 self.event("error", str(exc))
                 break
 
-    def start_legacy(self):
+    def _traiter_message(self, ligne):
+        """Messages '#...' envoyes par l'Arduino pendant un TRIGGER."""
+        if not self.legacy_acquiring:
+            return
+        if ligne.startswith("#START"):
+            self.legacy_started = True
+        elif ligne.startswith("#STOP"):
+            self._finir_legacy("acquisition terminee")
+        elif ligne.startswith("#ERR") and not self.legacy_started:
+            #trigger refuse (ex. 'deja en cours') : on annule et on remet l'Arduino au repos
+            self.legacy_acquiring = False
+            self.legacy_deadline = None
+            self.event("legacy_state", False)
+            self.event("status", "Trigger refuse par l'Arduino, arret de l'acquisition en cours. Recliquez.")
+            self.envoyer("X")
+
+    def start_legacy(self, freq_hz=None):
         if self.acq3:
             self.event("warning", "Arrêtez d'abord l'acquisition 3 voies.")
             return False
-        if not self.declencher():
-            return False
-        if not self.envoyer("T1"):
+        if self.ser is None or not self.ser.is_open:
+            self.event("status", "Arduino non connecté.")
             return False
         self.legacy_rows = []
-        self.has_moved = False
-        self.still_since = None
+        self.legacy_started = False
+        self.legacy_deadline = None
         self.legacy_t0 = time.time()
-        self.legacy_acquiring = True
+        self.legacy_acquiring = True          #avant l'envoi : la reponse peut arriver tres vite
+        ok = True
+        if freq_hz:
+            ok = self.envoyer(f"F{int(freq_hz)}")     #frequence d'echantillonnage
+        if ok:
+            ok = self.declencher()                    #'g' : trigger 5 V + acquisition
+        if not ok:
+            self.legacy_acquiring = False
+            return False
         self.event("legacy_state", True)
         self.event("status", "Trigger envoyé. Enregistrement en cours...")
         return True
 
     def stop_legacy(self, reason="arrêt manuel"):
+        if not self.legacy_acquiring or self.legacy_deadline is not None:
+            return
+        self.envoyer("X")                                   #arrete l'acquisition
+        self.legacy_deadline = time.time() + 5              #on attend #STOP (fin du tampon)
+        self.event("status", f"Arrêt demandé ({reason})...")
+
+    def _finir_legacy(self, reason):
         if not self.legacy_acquiring:
             return
         self.legacy_acquiring = False
-        self.envoyer("T0")
+        self.legacy_deadline = None
         self.event("legacy_state", False)
         self.event("status", f"Procédure terminée ({reason}).")
         self._save_legacy_csv()
@@ -336,13 +361,13 @@ class GestionnaireAcquisition :
         if not self.legacy_rows:
             self.event("status", "Aucune donnée à enregistrer.")
             return
-        name = f"mesure_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.csv"
+        name = f"trigger_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.csv"
         path = os.path.join(self.csv_dir, name)
         try:
             os.makedirs(self.csv_dir, exist_ok=True)
             with open(path, "w", newline="", encoding="utf-8") as fichier:
                 writer = csv.writer(fichier, delimiter=";")
-                writer.writerow(["temps_s", "pression", "flux", "piston_en_mouvement"])
+                writer.writerow(["temps_s"] + [f"adc_{v}" for v in VOIES] + [f"{v}_V" for v in VOIES])
                 writer.writerows(self.legacy_rows)
             self.event("status", f"CSV enregistré : {path} ({len(self.legacy_rows)} lignes)")
         except Exception as exc:
@@ -355,9 +380,9 @@ class GestionnaireAcquisition :
         if self.legacy_acquiring:
             self.event("warning", "Arrêtez d'abord la procédure TRIGGER en cours.")
             return False
-        port = trouver_port_arduino(self.port_fixe)
-        if port is None:
-            self.event("status", "Aucune carte Arduino détectée.")
+        port = self.port_fixe
+        if not port:
+            self.event("status", "Port série Arduino non configuré.")
             return False
 
         base = f"acq3voies_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}"
@@ -403,7 +428,8 @@ class GestionnaireAcquisition :
 
     def fermer(self):
         if self.legacy_acquiring:
-            self.stop_legacy("fermeture de la fenêtre")
+            self.envoyer("X")
+            self._finir_legacy("fermeture de la fenêtre")
         if self.acq3:
             self.stop_acq3("fermeture de la fenêtre")
             self.finish_acq3()
@@ -466,7 +492,7 @@ def enregistrer(port, freq_hz, duree_s, fichier, on_echantillon=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Acquisition 3 voies avec l'Arduino Uno")
-    parser.add_argument("--port", required=True, help="COM3, /dev/ttyACM0, ...")
+    parser.add_argument("--port", required=True, help="COM14, /dev/ttyACM0, ...")
     parser.add_argument("--freq", type=float, default=100, help="frequence en Hz (1 a 500)")
     parser.add_argument("--duree", type=float, default=10, help="duree en secondes")
     parser.add_argument("--sortie", default="mesure.csv", help="fichier CSV de sortie")
